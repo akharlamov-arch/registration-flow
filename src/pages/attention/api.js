@@ -147,3 +147,53 @@ export function submitBankCode(token, { target, code, amounts }) {
     body: JSON.stringify(amounts ? { target, amounts } : { target, code }),
   })
 }
+
+// ── Phone verification (ASTRA-18) ───────────────────────────────────────────
+// docs/conventions/portal-api-contract.md §9e in pijb. While
+// `customer.phone.required_for_bank` is true, every bank-connecting endpoint
+// answers 403 PHONE_VERIFICATION_REQUIRED, so Step 2 asks for a texted code
+// first (PhoneVerify.jsx). All three answer 404 while the feature is off.
+
+/**
+ * The SMS consent wording to show beside the phone field — the exact text the
+ * server records when the customer sends a code. English is the fallback
+ * (`consent.locale` says which text came back).
+ * Response: { success, consent: { version, locale, text, terms_url, privacy_url } }
+ */
+export function getPhoneConsent(token, locale) {
+  return apiFetch(`${BASE}/api/portal/phone/consent?locale=${encodeURIComponent(locale || 'en')}`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  })
+}
+
+/**
+ * Records the customer's consent to `consentVersion` and texts a 6-digit code
+ * to `phone`, in one step on the server. Without `phone` it is a step-up: the
+ * code goes to the phone already verified, and no consent version is sent.
+ * Response: { success, phone: { masked }, expires_in, resend_after }.
+ * Refusals: 422 INVALID_PHONE | CONSENT_REQUIRED (missing or outdated wording,
+ * or a step-up whose consent was withdrawn), 409 NO_VERIFIED_PHONE (step-up),
+ * 429 COOLDOWN | RATE_LIMITED, 503 UNAVAILABLE.
+ */
+export function requestPhoneCode(token, { phone, consentVersion, locale }) {
+  return apiFetch(`${BASE}/api/portal/phone/request-code`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ phone, consent_version: consentVersion, locale }),
+  })
+}
+
+/**
+ * Redeems the texted code.
+ * Response: { success, phone } — the summary's phone block, with
+ * `required_for_bank` already false. Refusals: 422 INVALID_CODE | EXPIRED,
+ * 429 LOCKED.
+ */
+export function verifyPhoneCode(token, code) {
+  return apiFetch(`${BASE}/api/portal/phone/verify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ code }),
+  })
+}

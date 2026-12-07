@@ -119,6 +119,73 @@ const passwords = new Map([
   // akharlamov@itrucking.org deliberately absent — that is the first-login demo.
 ])
 
+// ── Phone verification (ASTRA-18/-22) ──────────────────────────────────────
+// Mirrors pijb's PijbWeb.CustomerPortalPhoneController and the bank-connection
+// gate (docs/conventions/portal-api-contract.md §9e in pijb). Switched on by
+// default; /mock/phone/off makes every phone route 404 and `phone` null, the
+// way production behaves until `portal_phone_verification_enabled` is on.
+//
+// The texted code is always 123456 (logged). Other inputs reproduce the
+// refusals: a number ending 0000 → UNAVAILABLE; the code 999999 → EXPIRED; five
+// wrong codes → LOCKED; a sixth send within the hour → RATE_LIMITED.
+let phoneEnabled = true
+const PHONE_CODE = '123456'
+const CONSENT_VERSION = '2026-12-03'
+const RESEND_AFTER = Number(process.env.MOCK_RESEND_AFTER || 60)
+const CODE_TTL = 600
+const BANK_WINDOW_MS = 30 * 60e3
+const TERMS_URL = 'https://itrucking.pro/legal/terms'
+const PRIVACY_URL = 'https://itrucking.pro/legal/privacy'
+const CONSENT_TEXT =
+  'By entering my phone number and choosing "Send code," I agree to receive an automated one-time ' +
+  'verification code from iTrucking at this number. Message and data rates may apply. Message ' +
+  'frequency varies. Reply HELP for help, STOP to cancel. ' +
+  `Terms and conditions: ${TERMS_URL}. Privacy policy: ${PRIVACY_URL}.`
+
+// email → { verified, verifiedAt, lastVerifiedAt, consented, challenge, sends }
+const phones = new Map()
+const phoneState = (email) => {
+  if (!phones.has(email)) phones.set(email, { sends: [] })
+  return phones.get(email)
+}
+
+// Ten local digits for a US number (any punctuation, optional +1/1), or null.
+function usDigits(raw) {
+  if (typeof raw !== 'string') return null
+  const d = raw.replace(/\D/g, '')
+  const local = d.length === 11 && d.startsWith('1') ? d.slice(1) : d
+  return local.length === 10 ? local : null
+}
+const maskDigits = (d) => `•••-•••-••${d.slice(-2)}`
+const nationalDigits = (d) => `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`
+
+function phoneRequiredForBank(email) {
+  if (!phoneEnabled) return false
+  const st = phoneState(email)
+  return !st.lastVerifiedAt || Date.now() - Date.parse(st.lastVerifiedAt) > BANK_WINDOW_MS
+}
+
+// The summary's `phone` block (Pijb.Customers.Portal.phone_summary/1).
+function phoneSummary(email, onFile) {
+  if (!phoneEnabled) return null
+  const st = phoneState(email)
+  const d = usDigits(onFile)
+  return {
+    masked: st.verified ? maskDigits(st.verified) : null,
+    verified_at: st.verifiedAt || null,
+    last_verified_at: st.lastVerifiedAt || null,
+    required_for_bank: phoneRequiredForBank(email),
+    on_file: d ? nationalDigits(d) : null,
+  }
+}
+
+const phoneGateRefusal = (res) =>
+  send(res, 403, {
+    success: false,
+    code: 'PHONE_VERIFICATION_REQUIRED',
+    message: 'Please verify your phone before connecting a bank account.',
+  })
+
 // ── Fixtures ───────────────────────────────────────────────────────────────
 // Three personas, selected by the email typed at login. Each represents one
 // state of the portal.
@@ -315,6 +382,8 @@ function customerFor(email, origin) {
   // PROPOSED field — the current portal contract has no history.
   base.bank_history = history
 
+  base.phone = phoneSummary(resolved, base.contract_details?.values?.mobile_phone)
+
   return { has_password: passwords.has(resolved), ...base }
 }
 
@@ -371,6 +440,11 @@ const CONTROL_PAGE = () => `<!doctype html>
   ${FAILURES.map(([code, status, why]) =>
     `<a class="btn ghost" href="/mock/relink/${code}">Fail next with ${code} (${status}) — ${why}</a>`).join('')}
   <a class="btn ghost" href="/mock/relink/none">Let the next one succeed</a>
+  <p style="margin-top:16px">Phone verification (ASTRA-18): <strong>${phoneEnabled ? 'on' : 'off'}</strong>.
+    Code <code>${PHONE_CODE}</code>; <code>999999</code> expired; a number ending <code>0000</code> fails to send.</p>
+  <a class="btn ghost" href="/mock/phone/${phoneEnabled ? 'off' : 'on'}">Turn phone verification ${phoneEnabled ? 'off' : 'on'}</a>
+  <a class="btn ghost" href="/mock/phone/lapse">Let the 30-minute bank window lapse</a>
+  <a class="btn ghost" href="/mock/phone/reset">Forget every verified phone</a>
   <p>Change requests received: <strong>${submitted.length}</strong></p>
 </div>`
 
@@ -383,6 +457,15 @@ const server = createServer(async (req, res) => {
   if (pathname.startsWith('/mock/relink/')) {
     const code = pathname.split('/')[3]
     relinkFailure = code === 'none' ? null : code
+    return send(res, 302, '', { Location: '/mock' })
+  }
+
+  if (pathname.startsWith('/mock/phone/')) {
+    const what = pathname.split('/')[3]
+    if (what === 'on' || what === 'off') phoneEnabled = what === 'on'
+    // Pushes every verification out of the bank window, as if 30 minutes passed.
+    if (what === 'lapse') for (const st of phones.values()) if (st.lastVerifiedAt) st.lastVerifiedAt = new Date(0).toISOString()
+    if (what === 'reset') phones.clear()
     return send(res, 302, '', { Location: '/mock' })
   }
 
@@ -540,6 +623,7 @@ const server = createServer(async (req, res) => {
     const token = (req.headers.authorization || '').replace('Bearer ', '')
     const email = emailForToken(token)
     if (!email) return send(res, 401, { success: false, code: 'INVALID_SESSION' })
+    if (phoneRequiredForBank(email)) return phoneGateRefusal(res)
 
     const body = JSON.parse((await readBody(req)).toString() || '{}')
     const entry = addEntry(email, {
@@ -550,6 +634,72 @@ const server = createServer(async (req, res) => {
     })
     console.log(`manual bank submitted for ${email} → awaiting a manager`)
     return send(res, 201, { success: true, entry })
+  }
+
+  // ── Phone verification (ASTRA-18) ────────────────────────────────────────
+  if (pathname.startsWith('/api/portal/phone/')) {
+    if (!phoneEnabled) return send(res, 404, { success: false, code: 'NOT_FOUND', message: 'Not found' })
+    const token = (req.headers.authorization || '').replace('Bearer ', '')
+    const email = emailForToken(token)
+    if (!email) return send(res, 401, { success: false, code: 'INVALID_SESSION' })
+    const st = phoneState(email)
+    const refuse = (status, code) => send(res, status, { success: false, code, message: code })
+
+    if (pathname === '/api/portal/phone/consent') {
+      return send(res, 200, {
+        success: true,
+        consent: { version: CONSENT_VERSION, locale: 'en', text: CONSENT_TEXT, terms_url: TERMS_URL, privacy_url: PRIVACY_URL },
+      })
+    }
+
+    if (pathname === '/api/portal/phone/request-code') {
+      const body = JSON.parse((await readBody(req)).toString() || '{}')
+      const stepUp = body.phone === undefined || body.phone === null || body.phone === ''
+      let digits
+      if (stepUp) {
+        if (!st.verified) return refuse(409, 'NO_VERIFIED_PHONE')
+        if (!st.consented) return refuse(422, 'CONSENT_REQUIRED')
+        digits = st.verified
+      } else {
+        digits = usDigits(body.phone)
+        if (!digits) return refuse(422, 'INVALID_PHONE')
+        if (body.consent_version !== CONSENT_VERSION) return refuse(422, 'CONSENT_REQUIRED')
+      }
+      const now = Date.now()
+      if (st.challenge && now - st.challenge.sentAt < RESEND_AFTER * 1000) return refuse(429, 'COOLDOWN')
+      st.sends = st.sends.filter((t) => now - t < 3600e3)
+      if (st.sends.length >= 5) return refuse(429, 'RATE_LIMITED')
+      if (!stepUp) st.consented = true // the real server records the consent with the code
+      st.sends.push(now)
+      if (digits.endsWith('0000')) {
+        st.challenge = null
+        return refuse(503, 'UNAVAILABLE')
+      }
+      st.challenge = { digits, sentAt: now, attempts: 0 }
+      console.log(`phone code for ${email} → ${maskDigits(digits)}: ${PHONE_CODE}${stepUp ? ' (step-up)' : ''}`)
+      return send(res, 200, { success: true, phone: { masked: maskDigits(digits) }, expires_in: CODE_TTL, resend_after: RESEND_AFTER })
+    }
+
+    if (pathname === '/api/portal/phone/verify') {
+      const body = JSON.parse((await readBody(req)).toString() || '{}')
+      const ch = st.challenge
+      if (!ch) return refuse(422, 'INVALID_CODE')
+      if (ch.attempts >= 5) return refuse(429, 'LOCKED')
+      if (body.code === '999999' || Date.now() - ch.sentAt > CODE_TTL * 1000) return refuse(422, 'EXPIRED')
+      if (body.code !== PHONE_CODE) {
+        ch.attempts += 1
+        return ch.attempts >= 5 ? refuse(429, 'LOCKED') : refuse(422, 'INVALID_CODE')
+      }
+      const at = new Date().toISOString()
+      st.verified = ch.digits
+      st.verifiedAt = st.verifiedAt && st.verified === ch.digits ? st.verifiedAt : at
+      st.lastVerifiedAt = at
+      st.challenge = null
+      const customer = customerFor(email, origin)
+      return send(res, 200, { success: true, phone: customer.phone })
+    }
+
+    return send(res, 404, { success: false, code: 'NOT_FOUND' })
   }
 
   // ── Change requests ──────────────────────────────────────────────────────
@@ -588,6 +738,7 @@ const server = createServer(async (req, res) => {
     const token = (req.headers.authorization || '').replace('Bearer ', '')
     const email = emailForToken(token)
     if (!email) return send(res, 401, { success: false, code: 'INVALID_SESSION' })
+    if (phoneRequiredForBank(email)) return phoneGateRefusal(res)
     return send(res, 200, {
       success: true,
       relink_token: mintToken('relink', email),

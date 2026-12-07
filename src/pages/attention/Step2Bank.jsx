@@ -13,10 +13,17 @@
 // (PORTAL-MOOV-04). Where it stands is read from the summary on every render
 // (`openSubmission` over `bank_history`, plus `awaiting_codes`), so a reload
 // shows the same stage instead of dropping back to "connect".
+//
+// Connecting a bank first needs a texted phone code while the server says so
+// (`phone.required_for_bank`, ASTRA-18): the verify card stands above the
+// connect card, whose buttons appear once the phone is verified. The server
+// refuses the bank endpoints by itself (403 PHONE_VERIFICATION_REQUIRED); the
+// card is the way through, and a refusal re-reads the summary.
 
 import { useI18n } from '../../context/I18nContext'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import MoovFallback from './MoovFallback'
+import PhoneVerify, { PhoneVerified } from './PhoneVerify'
 import BankHistory from './BankHistory'
 import BankCodeEntry from './BankCodeEntry'
 import { bankLabel, bankChangeUnderWay, historyNoteKey, openSubmission } from '../../components/bankDisplay'
@@ -110,10 +117,12 @@ function SubmissionWaiting({ stage, submission }) {
 // page owns the flag because the click happens outside this tab; it is cleared
 // through `onConnectRequestHandled` the moment it is read.
 export default function Step2Bank({
-  token, bank, history = [], awaitingCodes = [], connected, onConnected, onManualSubmitted, onVerified, onRefresh,
-  connectRequested = false, onConnectRequestHandled,
+  token, bank, history = [], awaitingCodes = [], connected, phone, onConnected, onManualSubmitted, onVerified,
+  onPhoneVerified, onRefresh, connectRequested = false, onConnectRequestHandled,
 }) {
   const { t } = useI18n()
+  // `phone` is null while the feature is off: nothing is asked then.
+  const phoneRequired = phone?.required_for_bank === true
   // A bank on file that is not linked through Plaid (typed in, imported, or a
   // Plaid link from before live items were kept) is named, so the card never
   // says "No account connected" above a history listing that same account as
@@ -154,13 +163,19 @@ export default function Step2Bank({
   const fetchLinkToken = useCallback(async () => {
     const { ok, data } = await createPlaidVerificationSession(token)
 
+    // The phone check lapsed since the page loaded: show the verify card again.
+    if (data?.code === 'PHONE_VERIFICATION_REQUIRED') {
+      onRefresh?.()
+      return { ok: false, data: { code: data.code, message: t('attention.phone.gateExpired') } }
+    }
+
     if (!ok || !data?.success || !data?.relink_token) {
       return { ok: false, data: { code: 'PORTAL_SESSION_UNAVAILABLE' } }
     }
 
     relinkTokenRef.current = data.relink_token
     return fetchRelinkLinkToken(data.relink_token)
-  }, [token])
+  }, [token, onRefresh, t])
 
   const handleSuccess = useCallback(async (publicToken, metadata) => {
     setStatus('verifying')
@@ -225,7 +240,9 @@ export default function Step2Bank({
   //
   // Not while a verification code is awaited (PORTAL-MOOV-02): entering it is
   // what that customer came back for, and a new link would replace the bank it
-  // verifies. `requestHandledRef` keeps StrictMode's doubled mount effect from
+  // verifies. Nor while the phone check is due (ASTRA-22): the server would
+  // refuse the link session, and the verify card is what the tab shows then.
+  // `requestHandledRef` keeps StrictMode's doubled mount effect from
   // minting two link sessions for one click; it re-arms when the flag clears.
   const requestHandledRef = useRef(false)
   useEffect(() => {
@@ -237,7 +254,7 @@ export default function Step2Bank({
     requestHandledRef.current = true
 
     onConnectRequestHandled?.()
-    if (awaitingCodes.length === 0) connect()
+    if (awaitingCodes.length === 0 && !phoneRequired) connect()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reacts to the request, not to every new `connect`
   }, [connectRequested])
 
@@ -279,6 +296,23 @@ export default function Step2Bank({
         />
       ))}
 
+      {/* The phone check guards the connect card's buttons, so it stands above
+          that card and only where the card is shown. */}
+      {phone && !(connected && !relinking) && !(submission && !relinking) && (phoneRequired ? (
+        <PhoneVerify
+          token={token}
+          onFile={phone.on_file}
+          verifiedMasked={phone.verified_at ? phone.masked : null}
+          onVerified={(fresh) => {
+            // The gate's refusal that brought the card back is answered now.
+            setError(null)
+            onPhoneVerified(fresh)
+          }}
+        />
+      ) : (
+        phone.masked && <PhoneVerified masked={phone.masked} />
+      ))}
+
       {connected && !relinking ? (
         <Connected
           bank={bank}
@@ -309,34 +343,40 @@ export default function Step2Bank({
                 ))}
               </ul>
 
-              <button
-                type="button"
-                onClick={connect}
-                disabled={busy}
-                className="mt-6 px-5 py-2.5 text-sm font-semibold text-white bg-primary hover:bg-secondary rounded-lg
-                           shadow-ds-sm transition-colors duration-ds-normal cursor-pointer
-                           focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-60"
-              >
-                {busy
-                  ? (status === 'verifying' ? t('portal.bankGate.verifying') : t('attention.bank.opening'))
-                  : t('attention.bank.connect')}
-              </button>
-              {/* Deliberately quiet: Plaid is the path we want people on, so the
-                  fallback is smaller and carries no accent colour. The underline
-                  keeps it discoverable as a control without competing for the eye. */}
-              <p className="text-xs text-gray-500 mt-4 leading-relaxed">
-                {t('attention.moov.q')}{' '}
-                <button
-                  type="button"
-                  onClick={() => setMoovOpen(true)}
-                  className="font-medium text-gray-600 hover:text-gray-900 underline underline-offset-2
-                             transition-colors duration-ds-normal focus:outline-none focus:ring-2
-                             focus:ring-gray-300 rounded"
-                >
-                  {t('attention.moov.link')}
-                </button>
-                .
-              </p>
+              {phoneRequired ? (
+                <p className="text-xs text-gray-500 mt-6" data-role="phone-first">{t('attention.phone.connectAfter')}</p>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={connect}
+                    disabled={busy}
+                    className="mt-6 px-5 py-2.5 text-sm font-semibold text-white bg-primary hover:bg-secondary rounded-lg
+                               shadow-ds-sm transition-colors duration-ds-normal cursor-pointer
+                               focus:outline-none focus:ring-2 focus:ring-primary/30 disabled:opacity-60"
+                  >
+                    {busy
+                      ? (status === 'verifying' ? t('portal.bankGate.verifying') : t('attention.bank.opening'))
+                      : t('attention.bank.connect')}
+                  </button>
+                  {/* Deliberately quiet: Plaid is the path we want people on, so the
+                      fallback is smaller and carries no accent colour. The underline
+                      keeps it discoverable as a control without competing for the eye. */}
+                  <p className="text-xs text-gray-500 mt-4 leading-relaxed">
+                    {t('attention.moov.q')}{' '}
+                    <button
+                      type="button"
+                      onClick={() => setMoovOpen(true)}
+                      className="font-medium text-gray-600 hover:text-gray-900 underline underline-offset-2
+                                 transition-colors duration-ds-normal focus:outline-none focus:ring-2
+                                 focus:ring-gray-300 rounded"
+                    >
+                      {t('attention.moov.link')}
+                    </button>
+                    .
+                  </p>
+                </>
+              )}
 
               {relinking && (
                 <button
@@ -378,6 +418,7 @@ export default function Step2Bank({
         token={token}
         onClose={() => setMoovOpen(false)}
         onSubmitted={() => { setMoovOpen(false); onManualSubmitted() }}
+        onPhoneRequired={onRefresh}
       />
     </div>
   )

@@ -33,9 +33,12 @@ const REFUSAL_KEYS = {
   SAME_AS_CURRENT: 'attention.moov.errSameAsCurrent',
   SUBMISSION_OPEN: 'attention.moov.errSubmissionOpen',
   UPLOAD_FAILED: 'attention.moov.errUpload',
+  // The phone check behind every bank connection lapsed while the form was
+  // open (ASTRA-18): the step re-reads the summary and asks for a code again.
+  PHONE_VERIFICATION_REQUIRED: 'attention.phone.gateExpired',
 }
 
-export default function MoovFallback({ open, token, onClose, onSubmitted }) {
+export default function MoovFallback({ open, token, onClose, onSubmitted, onPhoneRequired }) {
   const { t } = useI18n()
   const [values, setValues] = useState(emptyBankDetails)
   // The picked void check itself; `values.voidCheck` holds its name, which is
@@ -109,6 +112,7 @@ export default function MoovFallback({ open, token, onClose, onSubmitted }) {
     }
 
     setFormError(t(REFUSAL_KEYS[data.code] || 'attention.moov.errGeneric'))
+    if (data.code === 'PHONE_VERIFICATION_REQUIRED') onPhoneRequired?.()
   }
 
   // errors hold translation keys; resolve at the point of display
