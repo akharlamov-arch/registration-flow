@@ -758,6 +758,8 @@ export default function AttentionPage() {
                 history={customer?.bank_history || []}
                 awaitingCodes={customer?.bank_verification?.awaiting_codes || []}
                 connected={linked}
+                phone={customer?.phone}
+                onPhoneVerified={(phone) => setCustomer((prev) => (prev ? { ...prev, phone } : prev))}
                 onConnected={() => refresh()}
                 onManualSubmitted={() => refresh()}
                 onVerified={(fresh) => (fresh ? setCustomer(fresh) : refresh())}
