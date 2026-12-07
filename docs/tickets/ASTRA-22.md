@@ -8,7 +8,7 @@
 > | ASTRA-15 / ASTRA-18 | `pijb-phx` | phone verification API, SMS consent records, the bank-connection gate — merged |
 > | **ASTRA-22** (this) | `registration-flow` | the Step 2 phone card, recovered from the uncommitted ASTRA-18 work |
 
-**Status:** ready for review (branch `ASTRA-22` off `main`). Staging switch-on of
+**Status:** ready for review — PR #12 (branch `ASTRA-22` off `main`). Staging switch-on of
 `portal_phone_verification_enabled` still open.
 **Date:** 2026-12-07
 
